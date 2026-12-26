@@ -33,6 +33,24 @@ class Prefs(ctx: Context) {
             _defaultFilter.intValue = v
             sp.edit().putInt("defaultFilter3", v).apply()
         }
+
+    /** Use Google ML Kit Document Scanner (free, on-device) for Document/Batch scans when available. */
+    private val _useMlKitScanner = mutableStateOf(sp.getBoolean("useMlKitScanner", true))
+    var useMlKitScanner: Boolean
+        get() = _useMlKitScanner.value
+        set(v) {
+            _useMlKitScanner.value = v
+            sp.edit().putBoolean("useMlKitScanner", v).apply()
+        }
+
+    /** Automatically capture a page in the built-in camera once the detected document frame stays steady. */
+    private val _autoCapture = mutableStateOf(sp.getBoolean("autoCapture", true))
+    var autoCapture: Boolean
+        get() = _autoCapture.value
+        set(v) {
+            _autoCapture.value = v
+            sp.edit().putBoolean("autoCapture", v).apply()
+        }
 }
 
 /** Saved signatures (transparent PNGs) used by the editor. */

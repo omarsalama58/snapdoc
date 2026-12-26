@@ -6,9 +6,12 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.util.Size
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -16,9 +19,13 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -37,6 +44,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.FlashAuto
 import androidx.compose.material.icons.filled.FlashOff
@@ -51,6 +59,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -60,8 +69,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -79,10 +93,12 @@ import com.google.zxing.common.HybridBinarizer
 import com.omarsalama58.snapdoc.data.DocStore
 import com.omarsalama58.snapdoc.data.Prefs
 import com.omarsalama58.snapdoc.data.ScanMode
+import com.omarsalama58.snapdoc.imaging.EdgeDetector
 import com.omarsalama58.snapdoc.imaging.EditParams
 import com.omarsalama58.snapdoc.imaging.Filter
 import com.omarsalama58.snapdoc.imaging.ImageOps
 import com.omarsalama58.snapdoc.imaging.Imaging
+import com.omarsalama58.snapdoc.scan.MlKitScanner
 import com.omarsalama58.snapdoc.ui.PrimaryButton
 import com.omarsalama58.snapdoc.ui.defaultDocName
 import com.omarsalama58.snapdoc.ui.theme.CyanAccent
@@ -96,10 +112,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import kotlin.math.hypot
+import kotlin.math.max
 
 private val codeReader = MultiFormatReader().apply {
     setHints(mapOf(DecodeHintType.TRY_HARDER to true))
@@ -118,6 +137,82 @@ private fun decodeCode(src: LuminanceSource): String? {
     return null
 }
 
+/** Converts an RGBA_8888 ImageProxy plane safely (handling row padding) into a scaled, rotated Bitmap. */
+private fun rgbaProxyToRotatedBitmap(image: ImageProxy, maxSide: Int = 300): Bitmap? {
+    val plane = image.planes.firstOrNull() ?: return null
+    val w = image.width
+    val h = image.height
+    if (w <= 0 || h <= 0) return null
+    val rowStride = plane.rowStride
+    val pixelStride = plane.pixelStride
+    if (pixelStride != 4) return null
+    val buf = plane.buffer
+    buf.rewind()
+    val raw = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    if (rowStride == w * 4) {
+        raw.copyPixelsFromBuffer(buf)
+    } else {
+        val packed = ByteArray(w * h * 4)
+        val row = ByteArray(rowStride)
+        for (y in 0 until h) {
+            val remaining = buf.remaining()
+            val toRead = minOf(rowStride, remaining)
+            buf.get(row, 0, toRead)
+            System.arraycopy(row, 0, packed, y * w * 4, w * 4)
+        }
+        raw.copyPixelsFromBuffer(ByteBuffer.wrap(packed))
+    }
+    val scaled = Imaging.scaleDown(raw, maxSide)
+    if (scaled !== raw) raw.recycle()
+    val rot = image.imageInfo.rotationDegrees
+    return if (rot != 0) {
+        val r = Imaging.rotate(scaled, rot)
+        if (r !== scaled) scaled.recycle()
+        r
+    } else scaled
+}
+
+/** Converts an RGBA_8888 ImageProxy plane to a grayscale luminance byte array for ZXing QR scanning. */
+private fun rgbaProxyToLuminance(image: ImageProxy): LuminanceSource? {
+    val plane = image.planes.firstOrNull() ?: return null
+    val w = image.width
+    val h = image.height
+    if (w <= 0 || h <= 0 || plane.pixelStride != 4) return null
+    val rowStride = plane.rowStride
+    val buf = plane.buffer
+    buf.rewind()
+    val lum = ByteArray(w * h)
+    val row = ByteArray(rowStride)
+    for (y in 0 until h) {
+        val toRead = minOf(rowStride, buf.remaining())
+        buf.get(row, 0, toRead)
+        val rowOff = y * w
+        for (x in 0 until w) {
+            val i = x * 4
+            val r = row[i].toInt() and 0xFF
+            val g = row[i + 1].toInt() and 0xFF
+            val b = row[i + 2].toInt() and 0xFF
+            lum[rowOff + x] = ((r * 77 + g * 150 + b * 29) shr 8).toByte()
+        }
+    }
+    return PlanarYUVLuminanceSource(lum, w, h, 0, 0, w, h, false)
+}
+
+private fun maxCornerMove(a: FloatArray, b: FloatArray): Float {
+    var m = 0f
+    for (i in 0 until 4) {
+        val d = hypot(a[2 * i] - b[2 * i], a[2 * i + 1] - b[2 * i + 1])
+        if (d > m) m = d
+    }
+    return m
+}
+
+private data class LiveQuad(val corners: FloatArray, val frameW: Int, val frameH: Int)
+
+private const val AUTO_HOLD_MS = 1050L
+private const val AUTO_COOLDOWN_MS = 2200L
+private const val STABLE_MOVE_EPS = 0.028f
+
 @Composable
 fun CameraScreen(
     store: DocStore,
@@ -128,11 +223,13 @@ fun CameraScreen(
     onBack: () -> Unit,
     onCaptured: (path: String, docId: String?, mode: ScanMode) -> Unit,
     onIdCaptured: (front: String, back: String?) -> Unit,
-    onDone: (docId: String) -> Unit
+    onDone: (docId: String) -> Unit,
+    onOpenSmartScan: (docId: String?, batch: Boolean) -> Unit
 ) {
     val ctx = LocalContext.current
     val activity = ctx as ComponentActivity
     val scope = rememberCoroutineScope()
+    val hasPlayServices = remember { MlKitScanner.isPlayServicesAvailable(ctx) }
 
     var hasPerm by remember {
         mutableStateOf(ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
@@ -143,14 +240,21 @@ fun CameraScreen(
     var docId by remember { mutableStateOf(initialDocId) }
     var mode by remember { mutableStateOf(initialMode) }
     var batch by remember { mutableStateOf(initialBatch) }
+    var autoCapture by remember { mutableStateOf(prefs.autoCapture) }
     var count by remember { mutableIntStateOf(0) }
     var busy by remember { mutableStateOf(false) }
     var flash by remember { mutableIntStateOf(ImageCapture.FLASH_MODE_OFF) }
     var idFront by remember { mutableStateOf<String?>(null) }
     var codeText by remember { mutableStateOf<String?>(null) }
 
+    // Live edge detection state
+    var liveQuad by remember { mutableStateOf<LiveQuad?>(null) }
+    var holdProgress by remember { mutableFloatStateOf(0f) }
+
     val modeState = rememberUpdatedState(mode)
     val codeState = rememberUpdatedState(codeText)
+    val busyState = rememberUpdatedState(busy)
+    val autoState = rememberUpdatedState(autoCapture)
 
     val previewView = remember {
         PreviewView(ctx).apply { scaleType = PreviewView.ScaleType.FIT_CENTER }
@@ -160,69 +264,31 @@ fun CameraScreen(
     }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     val analysis = remember {
-        ImageAnalysis.Builder().setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
-    }
-    LaunchedEffect(Unit) {
-        val main = Handler(Looper.getMainLooper())
-        analysis.setAnalyzer(analysisExecutor) { image ->
-            try {
-                if (modeState.value == ScanMode.CODE && codeState.value == null) {
-                    val plane = image.planes[0]
-                    val buf = plane.buffer
-                    val data = ByteArray(buf.remaining())
-                    buf.get(data)
-                    val src = PlanarYUVLuminanceSource(data, plane.rowStride, image.height, 0, 0, image.width, image.height, false)
-                    val text = decodeCode(src)
-                    if (text != null) main.post { if (codeText == null) codeText = text }
-                }
-            } catch (e: Throwable) {
-                // ignore a bad frame
-            } finally {
-                image.close()
-            }
-        }
-    }
-    DisposableEffect(Unit) {
-        onDispose {
-            analysis.clearAnalyzer()
-            analysisExecutor.shutdown()
-        }
-    }
-    LaunchedEffect(flash) { imageCapture.flashMode = flash }
-
-    DisposableEffect(hasPerm) {
-        var provider: ProcessCameraProvider? = null
-        if (hasPerm) {
-            val future = ProcessCameraProvider.getInstance(ctx)
-            future.addListener({
-                val p = future.get()
-                provider = p
-                val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
-                p.unbindAll()
-                try {
-                    p.bindToLifecycle(activity, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture, analysis)
-                } catch (e: Exception) {
-                    try {
-                        p.unbindAll()
-                        p.bindToLifecycle(activity, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture)
-                    } catch (e2: Exception) {
-                        toast(ctx, "Camera error")
-                    }
-                }
-            }, ContextCompat.getMainExecutor(ctx))
-        }
-        onDispose { provider?.unbindAll() }
+        val selector = ResolutionSelector.Builder()
+            .setResolutionStrategy(
+                ResolutionStrategy(Size(480, 640), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+            )
+            .build()
+        ImageAnalysis.Builder()
+            .setResolutionSelector(selector)
+            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .build()
     }
 
-    fun addToDoc(bmp: android.graphics.Bitmap): Pair<String, Int> {
+    fun addToDoc(bmp: Bitmap): Pair<String, Int> {
         val doc = docId?.let { store.load(it) } ?: store.create(defaultDocName())
         store.addPage(doc, bmp)
         return Pair(doc.id, doc.pages.size)
     }
 
+    val lastCaptureMs = remember { longArrayOf(0L) }
+
     fun capture() {
         if (busy || !hasPerm || mode == ScanMode.CODE) return
         busy = true
+        holdProgress = 0f
+        lastCaptureMs[0] = SystemClock.elapsedRealtime()
         val file = File(ctx.cacheDir, "cap_${System.currentTimeMillis()}.jpg")
         val currentMode = mode
         val currentBatch = batch
@@ -238,12 +304,13 @@ fun CameraScreen(
                                 if (bmp == null) null else {
                                     val card = ImageOps.ensureLandscape(Imaging.warp(bmp, Imaging.detectCorners(bmp)))
                                     val out = File(ctx.cacheDir, "id_${System.nanoTime()}.jpg")
-                                    FileOutputStream(out).use { card.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, it) }
+                                    FileOutputStream(out).use { card.compress(Bitmap.CompressFormat.JPEG, 92, it) }
                                     file.delete()
                                     out.absolutePath
                                 }
                             }
                             busy = false
+                            lastCaptureMs[0] = SystemClock.elapsedRealtime()
                             if (path == null) {
                                 toast(ctx, "Capture failed")
                             } else {
@@ -276,6 +343,7 @@ fun CameraScreen(
                                 count = result.second
                             }
                             busy = false
+                            lastCaptureMs[0] = SystemClock.elapsedRealtime()
                         }
 
                         else -> {
@@ -293,9 +361,168 @@ fun CameraScreen(
         )
     }
 
+    val captureState = rememberUpdatedState(::capture)
+
+    LaunchedEffect(Unit) {
+        val main = Handler(Looper.getMainLooper())
+        var lastDetectAt = 0L
+        var smoothed: FloatArray? = null
+        var missed = 0
+        var stableSince = 0L
+
+        analysis.setAnalyzer(analysisExecutor) { image ->
+            try {
+                val curMode = modeState.value
+                if (curMode == ScanMode.CODE && codeState.value == null) {
+                    val src = rgbaProxyToLuminance(image)
+                    if (src != null) {
+                        val text = decodeCode(src)
+                        if (text != null) main.post { if (codeText == null) codeText = text }
+                    }
+                    smoothed = null
+                    stableSince = 0L
+                    main.post {
+                        if (liveQuad != null) liveQuad = null
+                        if (holdProgress != 0f) holdProgress = 0f
+                    }
+                } else if (curMode != ScanMode.STAMP && curMode != ScanMode.CODE && !busyState.value) {
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastDetectAt >= 120L) {
+                        lastDetectAt = now
+                        val bmp = rgbaProxyToRotatedBitmap(image, maxSide = 280)
+                        if (bmp != null) {
+                            val fw = bmp.width
+                            val fh = bmp.height
+                            val det = EdgeDetector.detectLive(bmp)
+                            bmp.recycle()
+                            if (det != null) {
+                                missed = 0
+                                val prev = smoothed
+                                val cur = if (prev != null && maxCornerMove(prev, det.corners) < 0.25f) {
+                                    FloatArray(8) { prev[it] * 0.62f + det.corners[it] * 0.38f }
+                                } else {
+                                    stableSince = 0L
+                                    det.corners.copyOf()
+                                }
+                                val move = if (prev != null) maxCornerMove(prev, cur) else 1f
+                                smoothed = cur
+                                val cooldownOk = now - lastCaptureMs[0] > AUTO_COOLDOWN_MS
+                                var progress = 0f
+                                var triggerAuto = false
+                                if (autoState.value && cooldownOk && move < STABLE_MOVE_EPS) {
+                                    if (stableSince == 0L) stableSince = now
+                                    val elapsed = now - stableSince
+                                    progress = (elapsed.toFloat() / AUTO_HOLD_MS).coerceIn(0f, 1f)
+                                    if (elapsed >= AUTO_HOLD_MS) {
+                                        triggerAuto = true
+                                        stableSince = 0L
+                                    }
+                                } else {
+                                    stableSince = 0L
+                                }
+                                val drawCopy = cur.copyOf()
+                                main.post {
+                                    liveQuad = LiveQuad(drawCopy, fw, fh)
+                                    holdProgress = progress
+                                    if (triggerAuto && !busyState.value) {
+                                        captureState.value()
+                                    }
+                                }
+                            } else {
+                                missed++
+                                if (missed >= 3) {
+                                    smoothed = null
+                                    stableSince = 0L
+                                    main.post {
+                                        liveQuad = null
+                                        holdProgress = 0f
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if (smoothed != null) {
+                        smoothed = null
+                        stableSince = 0L
+                        main.post {
+                            liveQuad = null
+                            holdProgress = 0f
+                        }
+                    }
+                }
+            } catch (e: Throwable) {
+                // ignore a bad frame
+            } finally {
+                image.close()
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            analysis.clearAnalyzer()
+            analysisExecutor.shutdown()
+        }
+    }
+    LaunchedEffect(flash) { imageCapture.flashMode = flash }
+
+    DisposableEffect(hasPerm) {
+        var provider: ProcessCameraProvider? = null
+        if (hasPerm) {
+            val future = ProcessCameraProvider.getInstance(ctx)
+            future.addListener({
+                val p = future.get()
+                provider = p
+                val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
+                p.unbindAll()
+                try {
+                    p.bindToLifecycle(activity, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture, analysis)
+                } catch (e: Exception) {
+                    try {
+                        p.unbindAll()
+                        p.bindToLifecycle(activity, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture)
+                    } catch (e2: Exception) {
+                        toast(ctx, "Camera error")
+                    }
+                }
+            }, ContextCompat.getMainExecutor(ctx))
+        }
+        onDispose { provider?.unbindAll() }
+    }
+
     Box(Modifier.fillMaxSize().background(NavyDeep)) {
         if (hasPerm) {
             AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
+
+            // Live detected document boundary overlay (aligned with FIT_CENTER preview)
+            val lq = liveQuad
+            if (lq != null && mode != ScanMode.CODE && mode != ScanMode.STAMP) {
+                val locked = holdProgress > 0.05f
+                val strokeColor = if (locked) Color(0xFF2EE57D) else CyanAccent
+                Canvas(Modifier.fillMaxSize()) {
+                    val r = Imaging.fitRect(size.width, size.height, lq.frameW, lq.frameH)
+                    val pts = (0 until 4).map {
+                        Offset(r.l + lq.corners[2 * it] * r.w, r.t + lq.corners[2 * it + 1] * r.h)
+                    }
+                    val path = Path().apply {
+                        moveTo(pts[0].x, pts[0].y)
+                        lineTo(pts[1].x, pts[1].y)
+                        lineTo(pts[2].x, pts[2].y)
+                        lineTo(pts[3].x, pts[3].y)
+                        close()
+                    }
+                    drawPath(path, strokeColor.copy(alpha = if (locked) 0.16f + 0.12f * holdProgress else 0.12f))
+                    drawPath(
+                        path,
+                        strokeColor,
+                        style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    )
+                    pts.forEach {
+                        drawCircle(strokeColor, radius = 6.dp.toPx(), center = it)
+                    }
+                }
+            }
         } else {
             Column(
                 Modifier.fillMaxSize().padding(24.dp),
@@ -320,8 +547,28 @@ fun CameraScreen(
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = TextWhite)
             }
             Spacer(Modifier.weight(1f))
+            if (mode == ScanMode.DOC && hasPlayServices) {
+                FilterChip(
+                    selected = false,
+                    onClick = { onOpenSmartScan(docId, batch) },
+                    label = { Text("Smart", fontSize = 12.sp) },
+                    leadingIcon = { Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                )
+                Spacer(Modifier.size(6.dp))
+            }
+            if (mode != ScanMode.CODE && mode != ScanMode.STAMP) {
+                FilterChip(
+                    selected = autoCapture,
+                    onClick = {
+                        autoCapture = !autoCapture
+                        prefs.autoCapture = autoCapture
+                    },
+                    label = { Text("Auto", fontSize = 12.sp) }
+                )
+                Spacer(Modifier.size(6.dp))
+            }
             if (mode == ScanMode.DOC) {
-                FilterChip(selected = batch, onClick = { batch = !batch }, label = { Text("Batch") })
+                FilterChip(selected = batch, onClick = { batch = !batch }, label = { Text("Batch", fontSize = 12.sp) })
             }
             IconButton(onClick = {
                 flash = when (flash) {
@@ -342,30 +589,31 @@ fun CameraScreen(
             }
         }
 
-        // hint banner
-        val hint = when (mode) {
-            ScanMode.ID -> if (idFront == null) "Place the FRONT of the card and capture" else "Now capture the BACK of the card"
-            ScanMode.BOOK -> "Open the book flat. It will be split into two pages."
-            ScanMode.TEXT -> "Capture text to read it out loud as copyable text"
-            ScanMode.STAMP -> "Photos get the date and time written on them"
-            ScanMode.CODE -> "Point the camera at a QR code or barcode"
-            ScanMode.BOARD -> "Capture a whiteboard or slide"
-            ScanMode.DOC -> null
+        // hint / live status banner
+        val hint = when {
+            mode == ScanMode.ID -> if (idFront == null) "Place the FRONT of the card and capture" else "Now capture the BACK of the card"
+            mode == ScanMode.BOOK -> "Open the book flat. It will be split into two pages."
+            mode == ScanMode.TEXT -> "Capture text to read it out loud as copyable text"
+            mode == ScanMode.STAMP -> "Photos get the date and time written on them"
+            mode == ScanMode.CODE -> "Point the camera at a QR code or barcode"
+            mode == ScanMode.BOARD -> if (liveQuad != null && autoCapture && holdProgress > 0.05f) "Hold steady..." else "Capture a whiteboard or slide"
+            liveQuad != null && autoCapture && holdProgress > 0.05f -> "Hold steady — capturing..."
+            liveQuad != null -> "Document detected"
+            else -> "Align document inside frame"
         }
-        if (hint != null) {
-            Text(
-                hint,
-                color = TextWhite,
-                fontSize = 13.sp,
-                textAlign = TextAlign.Center,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 64.dp, start = 24.dp, end = 24.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(Color(0xAA0A1B3A))
-                    .padding(horizontal = 14.dp, vertical = 8.dp)
-            )
-        }
+        val pillColor = if (liveQuad != null && holdProgress > 0.05f) Color(0xCC104A2A) else Color(0xAA0A1B3A)
+        Text(
+            hint,
+            color = TextWhite,
+            fontSize = 13.sp,
+            textAlign = TextAlign.Center,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 64.dp, start = 24.dp, end = 24.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(pillColor)
+                .padding(horizontal = 14.dp, vertical = 8.dp)
+        )
 
         // bottom panel
         Column(
@@ -391,6 +639,8 @@ fun CameraScreen(
                             .clickable {
                                 mode = m
                                 idFront = null
+                                liveQuad = null
+                                holdProgress = 0f
                             }
                             .padding(horizontal = 14.dp, vertical = 8.dp)
                     )
@@ -419,7 +669,7 @@ fun CameraScreen(
                         Modifier
                             .size(78.dp)
                             .clip(CircleShape)
-                            .border(4.dp, CyanAccent, CircleShape)
+                            .border(4.dp, if (holdProgress > 0.05f) Color(0xFF2EE57D) else CyanAccent, CircleShape)
                             .padding(8.dp)
                             .clip(CircleShape)
                             .background(if (busy) TextMuted else TextWhite)

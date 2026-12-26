@@ -2,8 +2,10 @@ package com.omarsalama58.snapdoc.ui.settings
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -19,7 +21,6 @@ import com.omarsalama58.snapdoc.ui.AppBackground
 import com.omarsalama58.snapdoc.ui.TopBar
 import com.omarsalama58.snapdoc.ui.theme.CyanAccent
 import com.omarsalama58.snapdoc.ui.theme.TextMuted
-import com.omarsalama58.snapdoc.ui.theme.TextWhite
 
 @Composable
 fun SettingsScreen(prefs: Prefs, onBack: () -> Unit) {
@@ -27,6 +28,32 @@ fun SettingsScreen(prefs: Prefs, onBack: () -> Unit) {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
             TopBar("Settings", onBack = onBack)
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
+
+                Section("Scanning engine") {
+                    FilterChip(
+                        selected = prefs.useMlKitScanner,
+                        onClick = { prefs.useMlKitScanner = true },
+                        label = { Text("Smart (ML Kit)") }
+                    )
+                    FilterChip(
+                        selected = !prefs.useMlKitScanner,
+                        onClick = { prefs.useMlKitScanner = false },
+                        label = { Text("Built-in (OpenCV)") }
+                    )
+                }
+
+                Section("Auto-capture (built-in camera)") {
+                    FilterChip(
+                        selected = prefs.autoCapture,
+                        onClick = { prefs.autoCapture = true },
+                        label = { Text("On") }
+                    )
+                    FilterChip(
+                        selected = !prefs.autoCapture,
+                        onClick = { prefs.autoCapture = false },
+                        label = { Text("Off") }
+                    )
+                }
 
                 Section("PDF page size") {
                     FilterChip(selected = prefs.a4, onClick = { prefs.a4 = true }, label = { Text("A4") })
@@ -45,16 +72,21 @@ fun SettingsScreen(prefs: Prefs, onBack: () -> Unit) {
                     }
                 }
 
-                Text("SnapDoc 1.0.0", color = TextMuted, fontSize = 12.sp)
+                Text("SnapDoc 1.1.0", color = TextMuted, fontSize = 12.sp)
             }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Section(title: String, content: @Composable () -> Unit) {
     Column {
         Text(title, color = CyanAccent, fontSize = 14.sp, modifier = Modifier.padding(bottom = 6.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { content() }
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) { content() }
     }
 }

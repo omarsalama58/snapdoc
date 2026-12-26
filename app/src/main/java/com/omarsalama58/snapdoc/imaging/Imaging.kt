@@ -108,9 +108,12 @@ object Imaging {
     // ---------------------------------------------------------------- edge detection
 
     /** Returns 8 normalized values: TL, TR, BR, BL (x,y each). */
-    fun detectCorners(src: Bitmap): FloatArray {
-        EdgeDetector.detect(src)?.let { return it }
-        return detectCornersLegacy(src)
+    fun detectCorners(src: Bitmap): FloatArray = detectCornersResult(src).corners
+
+    /** Returns detected quad plus confidence (0..1); falls back to legacy Otsu with low confidence. */
+    fun detectCornersResult(src: Bitmap): Detection {
+        EdgeDetector.detectWithConfidence(src)?.let { return it }
+        return Detection(detectCornersLegacy(src), 0.15f)
     }
 
     private fun detectCornersLegacy(src: Bitmap): FloatArray {

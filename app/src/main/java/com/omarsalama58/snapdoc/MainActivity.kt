@@ -1,5 +1,6 @@
 package com.omarsalama58.snapdoc
 
+import android.app.Activity
 import android.graphics.Bitmap
 import android.content.Intent
 import android.net.Uri
@@ -9,6 +10,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -36,6 +38,7 @@ import com.omarsalama58.snapdoc.imaging.ImageOps
 import com.omarsalama58.snapdoc.imaging.Imaging
 import com.omarsalama58.snapdoc.imaging.PdfImport
 import com.omarsalama58.snapdoc.ocr.Ocr
+import com.omarsalama58.snapdoc.scan.MlKitScanner
 import com.omarsalama58.snapdoc.ui.BusyOverlay
 import com.omarsalama58.snapdoc.ui.TextResultDialog
 import com.omarsalama58.snapdoc.ui.camera.CameraScreen
@@ -126,6 +129,7 @@ private fun AppRoot(sharedUris: List<Uri>, onSharedHandled: () -> Unit) {
     var storeRev by remember { mutableIntStateOf(0) }
     var busy by remember { mutableStateOf<String?>(null) }
     var importTarget by remember { mutableStateOf<String?>(null) }
+    var smartScanTarget by remember { mutableStateOf<String?>(null) }
     var ocrText by remember { mutableStateOf<String?>(null) }
 
     fun push(s: Screen) { stack.add(s) }
@@ -140,6 +144,74 @@ private fun AppRoot(sharedUris: List<Uri>, onSharedHandled: () -> Unit) {
     BackHandler(enabled = stack.size > 1) { pop() }
 
     fun defaultFilter(): Filter = Filter.values()[prefs.defaultFilter.coerceIn(0, Filter.values().size - 1)]
+
+    // ML Kit Document Scanner result: pages are already cropped, straightened & cleaned (don't re-warp)
+    val mlKitLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { res ->
+        val target = smartScanTarget
+        smartScanTarget = null
+        if (res.resultCode == Activity.RESULT_OK) {
+            val uris = MlKitScanner.extractImageUris(res.data)
+            if (uris.isNotEmpty()) {
+                busy = if (uris.size == 1) "Saving page..." else "Saving ${uris.size} pages..."
+                scope.launch {
+                    val id = withContext(Dispatchers.IO) {
+                        val doc = target?.let { store.load(it) } ?: store.create(defaultDocName())
+                        for (u in uris) {
+                            val f = Imaging.copyUriToCache(ctx, u) ?: continue
+                            val bmp = Imaging.decodeFile(f.absolutePath)
+                            if (bmp != null) store.addPage(doc, bmp)
+                            f.delete()
+                        }
+                        doc.id
+                    }
+                    busy = null
+                    goDoc(id)
+                }
+            }
+        }
+    }
+
+    fun launchSmartScan(targetDocId: String?, batch: Boolean, fallbackOnError: Boolean = true) {
+        val act = ctx as? Activity
+        if (act == null) {
+            if (fallbackOnError) push(Screen.Camera(targetDocId, ScanMode.DOC, batch))
+            return
+        }
+        smartScanTarget = targetDocId
+        MlKitScanner.start(
+            activity = act,
+            pageLimit = 50,
+            allowGalleryImport = true,
+            onIntentSender = { sender ->
+                try {
+                    mlKitLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                } catch (e: Throwable) {
+                    smartScanTarget = null
+                    if (fallbackOnError) {
+                        toast(ctx, "Using built-in scanner")
+                        push(Screen.Camera(targetDocId, ScanMode.DOC, batch))
+                    } else {
+                        toast(ctx, "Smart scanner unavailable")
+                    }
+                }
+            },
+            onUnavailable = { msg ->
+                smartScanTarget = null
+                toast(ctx, msg)
+                if (fallbackOnError) push(Screen.Camera(targetDocId, ScanMode.DOC, batch))
+            }
+        )
+    }
+
+    fun openDocScan(targetDocId: String?, batch: Boolean) {
+        if (prefs.useMlKitScanner && MlKitScanner.isPlayServicesAvailable(ctx)) {
+            launchSmartScan(targetDocId, batch, fallbackOnError = true)
+        } else {
+            push(Screen.Camera(targetDocId, ScanMode.DOC, batch))
+        }
+    }
 
     // gallery import: one image -> manual crop, several -> automatic crop into one document
     fun handleImages(uris: List<Uri>, target: String?) {
@@ -220,12 +292,12 @@ private fun AppRoot(sharedUris: List<Uri>, onSharedHandled: () -> Unit) {
         key(current) {
             when (val s = current) {
                 Screen.Home -> HomeScreen(
-                    onScanDocument = { push(Screen.Camera(null, ScanMode.DOC, false)) },
+                    onScanDocument = { openDocScan(null, false) },
                     onImportFromGallery = { pickImages(null) },
                     onMyDocuments = { push(Screen.Documents) },
                     onTools = { push(Screen.Tools) },
                     onRecent = { push(Screen.Documents) },
-                    onBatchScan = { push(Screen.Camera(null, ScanMode.DOC, true)) },
+                    onBatchScan = { openDocScan(null, true) },
                     onSettings = { push(Screen.Settings) }
                 )
 
@@ -240,7 +312,10 @@ private fun AppRoot(sharedUris: List<Uri>, onSharedHandled: () -> Unit) {
                         push(Screen.Crop(path, docId, null, cropActionFor(mode)))
                     },
                     onIdCaptured = { front, back -> push(Screen.IdCompose(front, back)) },
-                    onDone = { id -> goDoc(id) }
+                    onDone = { id -> goDoc(id) },
+                    onOpenSmartScan = { docId, batch ->
+                        launchSmartScan(docId, batch, fallbackOnError = false)
+                    }
                 )
 
                 is Screen.IdCompose -> IdComposeScreen(
@@ -348,7 +423,7 @@ private fun AppRoot(sharedUris: List<Uri>, onSharedHandled: () -> Unit) {
                     startSelect = s.startSelect,
                     onBack = { pop() },
                     onEditPage = { i -> push(Screen.Editor(s.docId, i)) },
-                    onAddCamera = { push(Screen.Camera(s.docId, ScanMode.DOC, false)) },
+                    onAddCamera = { openDocScan(s.docId, false) },
                     onAddGallery = { pickImages(s.docId) },
                     onChanged = { storeRev++ },
                     onDeleted = { storeRev++; pop() },
